@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boccia</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #a9cfe6; font: 16px/1.4 "Segoe UI", system-ui, sans-serif; color: #2b2118; }
+  canvas { display: block; touch-action: none; cursor: crosshair; }
+  .box { position: fixed; background: rgba(255, 250, 240, .93); border-radius: 10px; padding: 10px 14px; }
+  #top { top: 12px; left: 12px; width: min(330px, calc(100vw - 190px)); box-sizing: border-box; }
+  #score { font-size: 24px; font-weight: 700; }
+  .red { color: #b3261e; } .blue { color: #1f4fa3; }
+  #msg { margin: 4px 0; min-height: 2.8em; }
+  #dist { font-size: 14px; }
+  #menu { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; }
+  button, select { font: inherit; font-size: 14px; padding: 5px 9px; border: 1px solid #8b7355; border-radius: 6px; background: #fff; color: inherit; cursor: pointer; }
+  #next { display: none; background: #2f6b3a; color: #fff; border-color: #2f6b3a; font-size: 16px; }
+  #bottom { bottom: 12px; left: 12px; width: min(420px, calc(100vw - 190px)); box-sizing: border-box; font-size: 14px; }
+  #bar { height: 16px; background: #d9cdb8; border-radius: 8px; overflow: hidden; margin: 4px 0 8px; }
+  #fill { height: 100%; width: 0; background: #d9822b; }
+  #error { display: none; top: 40%; left: 50%; transform: translateX(-50%); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="top" class="box">
+  <div id="score"></div>
+  <div id="msg"></div>
+  <div id="dist"></div>
+  <div id="menu">
+    <button id="next">Weiter</button>
+    <select id="mode" aria-label="Gegner">
+      <option value="easy">Computer: leicht</option>
+      <option value="medium" selected>Computer: mittel</option>
+      <option value="hard">Computer: schwer</option>
+      <option value="human">Zu zweit an einem PC</option>
+    </select>
+    <button id="restart">Neues Spiel</button>
+  </div>
+</div>
+<div id="bottom" class="box">
+  Wurfkraft
+  <div id="bar"><div id="fill"></div></div>
+  <div>Wurfhöhe: <b id="loft"></b> (Mausrad oder Pfeiltasten)</div>
+  <div>Mit der Maus zielen, linke Taste halten, loslassen zum Werfen.</div>
+</div>
+<div id="error" class="box">Das Spiel konnte nicht geladen werden. Bitte Internetverbindung prüfen und neu laden.</div>
+<script>
+  setTimeout(() => { if (!window.boccia) document.getElementById('error').style.display = 'block'; }, 10000);
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- Einstellungen (Meter, Sekunden, Kilogramm) ----------
+const LANE_W = 3, LANE_L = 12, WALL_H = 0.25;
+const MIN_PALLINO = 5;            // so weit muss der Pallino mindestens rollen
+const BALL_R = 0.0535, BALL_M = 0.92;
+const PAL_R = 0.035, PAL_M = 0.12;
+const G = 9.81, STEP = 1 / 240;
+const ROLL_DECEL = 0.9;           // Bremswirkung des Sandes
+const V_MIN = 1.5, V_MAX = 6.8;
+const BALLS_PER_TEAM = 4, WIN_SCORE = 7;
+const NOISE = { easy: 0.075, medium: 0.04, hard: 0.015 };
+const TEAMS = {
+  red: { name: 'Rot', color: 0xc62828, css: '#b3261e' },
+  blue: { name: 'Blau', color: 0x1e56b0, css: '#1f4fa3' }
+};
+const other = t => t === 'red' ? 'blue' : 'red';
+const $ = id => document.getElementById(id);
+
+// ---------- Szene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.xr.enabled = true;
+document.body.prepend(renderer.domElement);
+const canvas = renderer.domElement;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xa9cfe6);
+scene.fog = new THREE.Fog(0xa9cfe6, 25, 60);
+const rig = new THREE.Group();
+rig.position.z = 0.6;
+scene.add(rig);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.05, 100);
+rig.add(camera);
+function resetCamera() {
+  camera.position.set(0, 1.65, 0.5);
+  camera.rotation.set(-0.3, 0, 0);
+}
+resetCamera();
+
+const mapCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 30);
+mapCam.position.set(0, 15, -LANE_L / 2);
+mapCam.up.set(0, 0, -1);
+mapCam.lookAt(0, 0, -LANE_L / 2);
+
+scene.add(new THREE.HemisphereLight(0xe8f4ff, 0x8a7a55, 1.6));
+const sun = new THREE.DirectionalLight(0xfff0d0, 2.4);
+sun.position.set(5, 10, 1);
+sun.target.position.set(0, 0, -6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 25 });
+scene.add(sun, sun.target);
+
+function noiseTexture(base, spread, rx, ry) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d'), img = g.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const n = (Math.random() - 0.5) * spread;
+    for (let k = 0; k < 3; k++) img.data[i + k] = base[k] + n;
+    img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(rx, ry);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+function plane(w, h, mat, x, y, z) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, y, z);
+  m.receiveShadow = true;
+  scene.add(m);
+}
+function box(w, h, d, mat, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  scene.add(m);
+}
+plane(120, 120, new THREE.MeshLambertMaterial({ map: noiseTexture([104, 142, 74], 36, 50, 50) }), 0, -0.02, -10);
+plane(LANE_W, LANE_L + 2, new THREE.MeshLambertMaterial({ map: noiseTexture([214, 188, 142], 30, 3, 14) }), 0, 0, -LANE_L / 2 + 1);
+const wood = new THREE.MeshLambertMaterial({ color: 0x8a5a33 });
+box(0.08, WALL_H, LANE_L + 2, wood, -LANE_W / 2 - 0.04, WALL_H / 2, -LANE_L / 2 + 1);
+box(0.08, WALL_H, LANE_L + 2, wood, LANE_W / 2 + 0.04, WALL_H / 2, -LANE_L / 2 + 1);
+box(LANE_W + 0.16, WALL_H, 0.08, wood, 0, WALL_H / 2, -LANE_L - 0.04);
+const chalk = new THREE.MeshBasicMaterial({ color: 0xfdf8ea });
+plane(LANE_W, 0.04, chalk, 0, 0.003, -0.1);
+plane(LANE_W, 0.04, chalk, 0, 0.003, -MIN_PALLINO);
+
+const leaf = new THREE.MeshLambertMaterial({ color: 0x3f6b3a });
+for (const [x, z, s] of [[-6, -9, 1.2], [-8, -16, 1.6], [7, -12, 1.4], [6, -20, 1.8], [-4, -22, 1.5], [9, -5, 1.1], [-9, -4, 1.3], [2, -25, 1.6]]) {
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.15 * s, 0.2 * s, 1.4 * s), wood);
+  trunk.position.set(x, 0.7 * s, z);
+  const crown = new THREE.Mesh(new THREE.IcosahedronGeometry(1.2 * s, 1), leaf);
+  crown.position.set(x, 2.2 * s, z);
+  scene.add(trunk, crown);
+}
+
+// Anzeigetafel in der Szene (in der Brille ist nur sie sichtbar)
+const boardCanvas = document.createElement('canvas');
+boardCanvas.width = 1024; boardCanvas.height = 420;
+const boardTex = new THREE.CanvasTexture(boardCanvas);
+boardTex.colorSpace = THREE.SRGBColorSpace;
+const board = new THREE.Mesh(new THREE.PlaneGeometry(3, 1.23), new THREE.MeshBasicMaterial({ map: boardTex }));
+board.position.set(0, 1.45, -LANE_L - 0.8);
+scene.add(board);
+box(0.08, 0.9, 0.08, wood, -1.2, 0.45, -LANE_L - 0.85);
+box(0.08, 0.9, 0.08, wood, 1.2, 0.45, -LANE_L - 0.85);
+function drawBoard() {
+  const g = boardCanvas.getContext('2d');
+  g.fillStyle = '#fdf6e6'; g.fillRect(0, 0, 1024, 420);
+  g.textAlign = 'center';
+  g.font = 'bold 120px "Segoe UI", sans-serif';
+  g.fillStyle = TEAMS.red.css; g.fillText('Rot ' + game.score.red, 270, 135);
+  g.fillStyle = TEAMS.blue.css; g.fillText('Blau ' + game.score.blue, 754, 135);
+  g.fillStyle = '#2b2118'; g.font = '46px "Segoe UI", sans-serif';
+  const lines = [''];
+  for (const w of game.msg.split(' ')) {
+    const test = (lines.at(-1) + ' ' + w).trim();
+    if (g.measureText(test).width > 960) lines.push(w); else lines[lines.length - 1] = test;
+  }
+  lines.slice(0, 4).forEach((l, i) => g.fillText(l, 512, 220 + i * 56));
+  boardTex.needsUpdate = true;
+}
+
+// ---------- Ton ----------
+let audio;
+function initAudio() {
+  audio ??= new AudioContext();
+  if (audio.state === 'suspended') audio.resume();
+}
+function knock(strength, freq) {
+  if (!audio || strength < 0.15) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = 'triangle';
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(freq / 2, t + 0.07);
+  g.gain.setValueAtTime(Math.min(0.4, strength * 0.12), t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+  o.connect(g).connect(audio.destination);
+  o.start(t); o.stop(t + 0.1);
+}
+
+// ---------- Physik ----------
+const balls = [];
+function makeMesh(team) {
+  const pal = team === 'pallino', r = pal ? PAL_R : BALL_R;
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 32, 20),
+    new THREE.MeshStandardMaterial({ color: pal ? 0xfff6d0 : TEAMS[team].color, roughness: 0.35 }));
+  if (!pal) {   // heller Ring macht das Rollen sichtbar
+    m.add(new THREE.Mesh(new THREE.TorusGeometry(r * 0.985, r * 0.05, 8, 40), new THREE.MeshStandardMaterial({ color: 0xf3e9d8 })));
+  }
+  m.castShadow = true;
+  return m;
+}
+function addBall(team, p, v) {
+  const pal = team === 'pallino';
+  const b = { team, r: pal ? PAL_R : BALL_R, m: pal ? PAL_M : BALL_M, p: p.clone(), v: v.clone(), out: false, mesh: makeMesh(team) };
+  scene.add(b.mesh);
+  balls.push(b);
+  return b;
+}
+function groundStep(b, dt, sound) {
+  b.v.y -= G * dt;
+  b.p.addScaledVector(b.v, dt);
+  if (b.p.y > b.r) return;
+  b.p.y = b.r;
+  const h = Math.hypot(b.v.x, b.v.z);
+  let loss;
+  if (b.v.y < -0.3) {           // Aufprall: Sand schluckt viel Energie
+    const e = 0.22, imp = (1 + e) * -b.v.y;
+    loss = Math.min(0.4 * imp, h * 2 / 7);
+    if (sound) knock(-b.v.y * 0.6, 110);
+    b.v.y *= -e;
+  } else {                       // Rollen
+    loss = ROLL_DECEL * dt;
+    b.v.y = 0;
+  }
+  const k = h > loss ? (h - loss) / h : 0;
+  b.v.x *= k; b.v.z *= k;
+}
+function wallStep(b) {
+  const lim = LANE_W / 2 - b.r;
+  const over = b.p.y - b.r > WALL_H;
+  if (!over) {
+    if (Math.abs(b.p.x) > lim && b.p.x * b.v.x > 0) { knock(Math.abs(b.v.x), 190); b.v.x *= -0.5; b.p.x = Math.sign(b.p.x) * lim; }
+    if (b.p.z < -LANE_L + b.r && b.v.z < 0) { knock(-b.v.z, 190); b.v.z *= -0.4; b.p.z = -LANE_L + b.r; }
+  }
+  if (Math.abs(b.p.x) > LANE_W / 2 + 0.05 || b.p.z < -LANE_L - 0.05 || b.p.z > 2) {
+    b.out = true; b.v.set(0, 0, 0); b.mesh.visible = false;
+  }
+}
+const n = new THREE.Vector3(), rel = new THREE.Vector3(), axis = new THREE.Vector3(), dq = new THREE.Quaternion();
+function collide(a, b) {
+  n.subVectors(b.p, a.p);
+  const d = n.length(), min = a.r + b.r;
+  if (d >= min || d === 0) return;
+  n.divideScalar(d);
+  const ma = b.m / (a.m + b.m), mb = 1 - ma;
+  a.p.addScaledVector(n, -(min - d) * ma);
+  b.p.addScaledVector(n, (min - d) * mb);
+  const vn = rel.subVectors(b.v, a.v).dot(n);
+  if (vn >= 0) return;
+  a.v.addScaledVector(n, 1.75 * vn * ma);
+  b.v.addScaledVector(n, -1.75 * vn * mb);
+  knock(-vn, 620);
+}
+function physicsStep() {
+  const live = balls.filter(b => !b.out);
+  for (const b of live) {
+    groundStep(b, STEP, true);
+    wallStep(b);
+    const h = Math.hypot(b.v.x, b.v.z);
+    if (h > 0) {
+      axis.set(b.v.z / h, 0, -b.v.x / h);
+      b.mesh.quaternion.premultiply(dq.setFromAxisAngle(axis, h / b.r * STEP));
+    }
+  }
+  for (let i = 0; i < live.length; i++)
+    for (let j = i + 1; j < live.length; j++)
+      if (!live[i].out && !live[j].out) collide(live[i], live[j]);
+}
+const moving = () => balls.some(b => !b.out && (b.v.lengthSq() > 1e-4 || b.p.y > b.r + 0.002));
+
+// ---------- Spielregeln ----------
+const START = new THREE.Vector3(0, 0.7, -0.1);
+const game = { score: { red: 0, blue: 0 }, left: {}, turn: 'red', starter: 'red', state: 'aim', msg: '', timer: 0, quiet: 0 };
+const pallino = () => balls.find(b => b.team === 'pallino');
+const gap = b => { const p = pallino(); return Math.max(0, Math.hypot(b.p.x - p.p.x, b.p.z - p.p.z) - b.r - p.r); };
+const best = t => Math.min(Infinity, ...balls.filter(b => b.team === t && !b.out).map(gap));
+const isAI = t => t === 'blue' && $('mode').value !== 'human';
+const cm = d => d === Infinity ? 'noch keine' : (d * 100).toFixed(d < 0.1 ? 1 : 0).replace('.', ',') + ' cm';
+
+function setMsg(text) {
+  game.msg = text;
+  $('msg').textContent = text;
+  $('score').innerHTML = `<span class="red">Rot ${game.score.red}</span> : <span class="blue">${game.score.blue} Blau</span>`;
+  $('dist').textContent = pallino() ? `Abstand zum Pallino: Rot ${cm(best('red'))}, Blau ${cm(best('blue'))}` : `Gespielt wird bis ${WIN_SCORE} Punkte.`;
+  $('next').style.display = game.state === 'end' || game.state === 'over' ? '' : 'none';
+  $('next').textContent = game.state === 'over' ? 'Neues Spiel' : 'Nächste Runde';
+  drawBoard();
+}
+function clearBalls() {
+  for (const b of balls) scene.remove(b.mesh);
+  balls.length = 0;
+}
+function startRound() {
+  clearBalls();
+  game.left = { red: BALLS_PER_TEAM, blue: BALLS_PER_TEAM };
+  beginTurn(game.starter);
+}
+function newGame() {
+  game.score = { red: 0, blue: 0 };
+  game.starter = 'red';
+  startRound();
+}
+function beginTurn(team, prefix = '') {
+  game.turn = team;
+  game.state = isAI(team) ? 'think' : 'aim';
+  game.timer = 1;
+  charge = null;
+  const name = TEAMS[team].name;
+  let t;
+  if (!pallino()) t = game.state === 'think' ? `${name} wirft den Pallino.` : `${name}: Wirf den Pallino über die hintere Linie.`;
+  else t = game.state === 'think' ? `${name} überlegt …` : `${name} ist dran. Noch ${game.left[team]} ${game.left[team] === 1 ? 'Kugel' : 'Kugeln'}.`;
+  refreshHand();
+  setMsg((prefix + ' ' + t).trim());
+}
+function throwBall(p, v) {
+  if (pallino()) { game.left[game.turn]--; addBall(game.turn, p, v); }
+  else addBall('pallino', p, v);
+  game.state = 'roll';
+  game.quiet = 0;
+  refreshHand();
+}
+function afterRoll() {
+  const p = pallino();
+  const thrown = balls.length - 1;
+  if (thrown === 0) {
+    if (p.out || p.p.z > -MIN_PALLINO) {
+      clearBalls();
+      return beginTurn(game.turn, p.out ? 'Pallino im Aus.' : 'Zu kurz.');
+    }
+    return beginTurn(game.turn);
+  }
+  if (p.out) {
+    game.state = 'end';
+    return setMsg('Der Pallino ist aus der Bahn geflogen. Die Runde zählt nicht.');
+  }
+  const { red, blue } = game.left;
+  if (red + blue === 0) return finishRound();
+  const last = game.turn, foe = other(last);
+  // Wer weiter weg liegt, ist dran; bei Gleichstand wird gewechselt.
+  let next = best(last) < best(foe) ? foe : best(last) > best(foe) ? last : foe;
+  if (game.left[next] === 0) next = other(next);
+  beginTurn(next);
+}
+function finishRound() {
+  const r = best('red'), b = best('blue');
+  if (r === b) { game.state = 'end'; return setMsg('Gleichstand. Keine Punkte in dieser Runde.'); }
+  const w = r < b ? 'red' : 'blue', limit = Math.max(r, b);
+  const pts = balls.filter(x => x.team === w && !x.out && gap(x) < limit).length;
+  game.score[w] += pts;
+  game.starter = w;
+  const p = `${pts} ${pts === 1 ? 'Punkt' : 'Punkte'}`;
+  if (game.score[w] >= WIN_SCORE) {
+    game.state = 'over';
+    setMsg(`${TEAMS[w].name} holt ${p} und gewinnt das Spiel!`);
+  } else {
+    game.state = 'end';
+    setMsg(`${TEAMS[w].name} holt ${p}.`);
+  }
+}
+function goOn() {
+  if (game.state === 'over') newGame();
+  else if (game.state === 'end') startRound();
+}
+
+// ---------- Computergegner ----------
+function velocity(speed, pitch, yaw) {
+  const h = speed * Math.cos(pitch);
+  return new THREE.Vector3(Math.sin(yaw) * h, speed * Math.sin(pitch), -Math.cos(yaw) * h);
+}
+function rollDistance(speed, pitch, r) {
+  const b = { r, p: START.clone(), v: velocity(speed, pitch, 0) };
+  for (let i = 0; i < 6000; i++) {
+    groundStep(b, STEP, false);
+    if (b.v.lengthSq() < 1e-6 && b.p.y <= r) break;
+  }
+  return START.z - b.p.z;
+}
+function solveSpeed(dist, pitch, r) {
+  let lo = 0.5, hi = 10;
+  for (let i = 0; i < 18; i++) {
+    const mid = (lo + hi) / 2;
+    if (rollDistance(mid, pitch, r) < dist) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+function aiThrow() {
+  const noise = NOISE[$('mode').value] ?? NOISE.medium;
+  let pitch = 0.3, tx, tz, r = BALL_R, boost = 1;
+  const p = pallino();
+  if (!p) {
+    r = PAL_R; tx = (Math.random() - 0.5) * 1.6; tz = -(6.5 + Math.random() * 3.5);
+  } else {
+    tx = p.p.x; tz = p.p.z + p.r + BALL_R;
+    const foes = balls.filter(b => b.team === 'red' && !b.out).sort((a, b) => gap(a) - gap(b));
+    if (foes[0] && gap(foes[0]) < 0.2 && Math.random() < 0.4) {   // gegnerische Kugel wegschießen
+      tx = foes[0].p.x; tz = foes[0].p.z; boost = 1.3; pitch = 0.15;
+    }
+  }
+  const dx = tx - START.x, dz = START.z - tz;
+  const speed = solveSpeed(Math.hypot(dx, dz), pitch, r) * boost * (1 + gauss() * noise);
+  throwBall(START, velocity(speed, pitch, Math.atan2(dx, dz) + gauss() * noise * 0.5));
+}
+
+// ---------- Maussteuerung ----------
+let yaw = 0, loft = 18, charge = null;
+const ray = new THREE.Raycaster(), ptr = new THREE.Vector2(), hit = new THREE.Vector3();
+const floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const power = () => charge === null ? 0 : 1 - Math.abs(1 - (charge / 1.8) % 2);   // steigt und fällt wieder
+function setLoft(v) {
+  loft = Math.max(0, Math.min(55, v));
+  $('loft').textContent = loft + '°' + (loft < 10 ? ' flach' : loft > 35 ? ' hoch' : '');
+}
+function aimAt(e) {
+  ptr.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2);
+  ray.setFromCamera(ptr, camera);
+  // Oberhalb des Horizonts zählt nur die Seitenrichtung.
+  const target = ray.ray.intersectPlane(floor, hit) ?? hit.copy(ray.ray.origin).addScaledVector(ray.ray.direction, 20);
+  yaw = Math.max(-0.35, Math.min(0.35, Math.atan2(target.x - START.x, Math.max(0.5, START.z - target.z))));
+}
+canvas.addEventListener('pointermove', aimAt);
+canvas.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  initAudio();
+  aimAt(e);
+  if (game.state === 'aim') { charge = 0; canvas.setPointerCapture(e.pointerId); }
+});
+canvas.addEventListener('pointerup', () => {
+  if (charge === null || game.state !== 'aim') return;
+  const speed = V_MIN + (V_MAX - V_MIN) * power();
+  charge = null;
+  throwBall(START, velocity(speed, loft * Math.PI / 180, yaw));
+});
+canvas.addEventListener('pointercancel', () => { charge = null; });
+addEventListener('wheel', e => setLoft(loft - Math.sign(e.deltaY) * 3), { passive: true });
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.key === 'ArrowUp') setLoft(loft + 3);
+  if (e.key === 'ArrowDown') setLoft(loft - 3);
+});
+$('next').onclick = goOn;
+$('restart').onclick = newGame;
+$('mode').onchange = () => { $('mode').blur(); newGame(); };
+
+// Kugel in der Hand und Ziellinie
+let hand = null;
+const aimLine = new THREE.Group();
+const dotMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+for (let i = 1; i <= 8; i++) {
+  const d = new THREE.Mesh(new THREE.CircleGeometry(0.025, 16), dotMat);
+  d.rotation.x = -Math.PI / 2;
+  d.position.set(0, 0.006, -i * 0.4);
+  aimLine.add(d);
+}
+aimLine.position.set(START.x, 0, START.z);
+scene.add(aimLine);
+function refreshHand() {
+  if (hand) hand.removeFromParent();
+  hand = null;
+  if (game.state !== 'aim') return;
+  hand = makeMesh(pallino() ? game.turn : 'pallino');
+  scene.add(hand);
+}
+
+// ---------- Quest-Controller: Trigger halten, schwingen, loslassen ----------
+let holder = null, track = [];
+for (const i of [0, 1]) {
+  const c = renderer.xr.getController(i);
+  c.add(new THREE.Mesh(new THREE.SphereGeometry(0.02, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffffff })));
+  c.visible = false;
+  c.addEventListener('selectstart', () => {
+    initAudio();
+    if (game.state === 'aim') { holder = c; track = []; } else goOn();
+  });
+  c.addEventListener('selectend', () => {
+    if (holder !== c) return;
+    holder = null;
+    if (game.state !== 'aim' || track.length < 2) return;
+    const a = track[0], b = track.at(-1), dt = b.t - a.t;
+    if (dt <= 0) return;
+    const v = b.p.clone().sub(a.p).divideScalar(dt);
+    if (v.length() < 0.8 || v.z > 0) return;    // nur losgelassen, nicht geworfen
+    if (b.p.z < -0.6) return setMsg('Bitte hinter der vorderen Linie werfen.');
+    throwBall(b.p, v);
+  });
+  rig.add(c);
+}
+renderer.xr.addEventListener('sessionend', () => { holder = null; resetCamera(); resize(); });
+navigator.xr?.isSessionSupported('immersive-vr').then(ok => {
+  if (ok) document.body.append(VRButton.createButton(renderer));
+}).catch(() => {});
+
+// ---------- Ablauf ----------
+let acc = 0;
+function update(dt) {
+  if (charge !== null) charge += dt;
+  if (game.state === 'think' && (game.timer -= dt) <= 0) aiThrow();
+  if (game.state === 'roll') {
+    acc += dt;
+    while (acc >= STEP) { physicsStep(); acc -= STEP; }
+    game.quiet = moving() ? 0 : game.quiet + dt;
+    if (game.quiet > 0.5) { acc = 0; afterRoll(); }
+  }
+}
+function render(time) {
+  const xr = renderer.xr.isPresenting;
+  for (const b of balls) b.mesh.position.copy(b.p);
+  if (hand) {
+    if (xr) {
+      hand.visible = !!holder;
+      if (holder) {
+        holder.getWorldPosition(hand.position);
+        track.push({ t: time / 1000, p: hand.position.clone() });
+        while (track.length > 2 && track.at(-1).t - track[0].t > 0.08) track.shift();
+      }
+    } else {
+      hand.visible = true;
+      hand.position.copy(START);
+    }
+  }
+  aimLine.visible = !xr && game.state === 'aim';
+  aimLine.rotation.y = -yaw;
+  $('fill').style.width = power() * 100 + '%';
+
+  if (xr) return renderer.render(scene, camera);
+  const W = innerWidth, H = innerHeight;
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, W, H);
+  renderer.render(scene, camera);
+  // Draufsicht rechts
+  const mh = Math.min(H - 24, 560), mw = Math.min(150, mh * 0.27);
+  const halfH = LANE_L / 2 + 0.4, halfW = halfH * mw / mh;
+  Object.assign(mapCam, { left: -halfW, right: halfW, top: halfH, bottom: -halfH });
+  mapCam.updateProjectionMatrix();
+  const x = W - mw - 12, y = H - mh - 12;
+  renderer.setScissorTest(true);
+  renderer.setScissor(x, y, mw, mh);
+  renderer.setViewport(x, y, mw, mh);
+  // Kugeln in der Draufsicht größer zeichnen, damit man sie erkennt
+  for (const b of balls) b.mesh.scale.setScalar(b.team === 'pallino' ? 2.2 : 1.7);
+  if (hand) hand.visible = false;
+  renderer.render(scene, mapCam);
+  for (const b of balls) b.mesh.scale.setScalar(1);
+  renderer.setScissorTest(false);
+}
+function resize() {
+  if (renderer.xr.isPresenting) return;
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+setLoft(18);
+newGame();
+let lastT;
+renderer.setAnimationLoop(t => {
+  const dt = Math.min(0.05, (t - (lastT ?? t)) / 1000);
+  lastT = t;
+  update(dt);
+  render(t);
+});
+window.boccia = { game, balls, update, throwBall, velocity, solveSpeed, rollDistance, START, best, gap, goOn, newGame };
+</script>
+</body>
+</html>
