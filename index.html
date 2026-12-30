@@ -19,6 +19,9 @@
   #bottom { bottom: 12px; left: 12px; width: min(420px, calc(100vw - 190px)); box-sizing: border-box; font-size: 14px; }
   #bar { height: 16px; background: #d9cdb8; border-radius: 8px; overflow: hidden; margin: 4px 0 8px; }
   #fill { height: 100%; width: 0; background: #d9822b; }
+  #net { margin-top: 8px; padding-top: 8px; border-top: 1px solid #d9cdb8; font-size: 14px; }
+  #net input { font: inherit; font-size: 18px; width: 5em; padding: 3px 6px; border: 1px solid #8b7355; border-radius: 6px; }
+  #netstatus { min-height: 1.4em; }
   #error { display: none; top: 40%; left: 50%; transform: translateX(-50%); }
 </style>
 <script type="importmap">
@@ -42,6 +45,15 @@
       <option value="human">Zu zweit an einem PC</option>
     </select>
     <button id="restart">Neues Spiel</button>
+  </div>
+  <div id="net">
+    <div id="netstatus">Mit zwei Brillen oder PCs spielen:</div>
+    <div id="netstart">
+      <button id="host">Spiel eröffnen</button>
+      oder Code <input id="code" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Code">
+      <button id="join">Beitreten</button>
+    </div>
+    <button id="leave" style="display:none">Verbindung beenden</button>
   </div>
 </div>
 <div id="bottom" class="box">
@@ -73,6 +85,9 @@ const TEAMS = {
   red: { name: 'Rot', color: 0xc62828, css: '#b3261e' },
   blue: { name: 'Blau', color: 0x1e56b0, css: '#1f4fa3' }
 };
+let net = null;                   // Verbindung zum Mitspieler, null = ohne
+const isHost = () => net?.role === 'host';
+const isGuest = () => net?.role === 'guest' && net.joined;
 const other = t => t === 'red' ? 'blue' : 'red';
 const $ = id => document.getElementById(id);
 
@@ -183,7 +198,9 @@ function drawBoard() {
     const test = (lines.at(-1) + ' ' + w).trim();
     if (g.measureText(test).width > 960) lines.push(w); else lines[lines.length - 1] = test;
   }
-  lines.slice(0, 4).forEach((l, i) => g.fillText(l, 512, 220 + i * 56));
+  lines.slice(0, 3).forEach((l, i) => g.fillText(l, 512, 220 + i * 56));
+  const info = netLine();
+  if (info) { g.font = 'bold 38px "Segoe UI", sans-serif'; g.fillStyle = '#2f6b3a'; g.fillText(info, 512, 396); }
   boardTex.needsUpdate = true;
 }
 
@@ -194,7 +211,9 @@ function initAudio() {
   if (audio.state === 'suspended') audio.resume();
 }
 function knock(strength, freq) {
-  if (!audio || strength < 0.15) return;
+  if (strength < 0.15) return;
+  if (isHost()) send({ t: 'k', s: strength, f: freq });
+  if (!audio) return;
   const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
   o.type = 'triangle';
   o.frequency.setValueAtTime(freq, t);
@@ -269,16 +288,18 @@ function collide(a, b) {
   b.v.addScaledVector(n, -1.75 * vn * mb);
   knock(-vn, 620);
 }
+function spin(b, dx, dz) {
+  const d = Math.hypot(dx, dz);
+  if (d === 0) return;
+  axis.set(dz / d, 0, -dx / d);
+  b.mesh.quaternion.premultiply(dq.setFromAxisAngle(axis, d / b.r));
+}
 function physicsStep() {
   const live = balls.filter(b => !b.out);
   for (const b of live) {
     groundStep(b, STEP, true);
     wallStep(b);
-    const h = Math.hypot(b.v.x, b.v.z);
-    if (h > 0) {
-      axis.set(b.v.z / h, 0, -b.v.x / h);
-      b.mesh.quaternion.premultiply(dq.setFromAxisAngle(axis, h / b.r * STEP));
-    }
+    spin(b, b.v.x * STEP, b.v.z * STEP);
   }
   for (let i = 0; i < live.length; i++)
     for (let j = i + 1; j < live.length; j++)
@@ -292,7 +313,8 @@ const game = { score: { red: 0, blue: 0 }, left: {}, turn: 'red', starter: 'red'
 const pallino = () => balls.find(b => b.team === 'pallino');
 const gap = b => { const p = pallino(); return Math.max(0, Math.hypot(b.p.x - p.p.x, b.p.z - p.p.z) - b.r - p.r); };
 const best = t => Math.min(Infinity, ...balls.filter(b => b.team === t && !b.out).map(gap));
-const isAI = t => t === 'blue' && $('mode').value !== 'human';
+const isAI = t => t === 'blue' && !net?.joined && $('mode').value !== 'human';
+const canThrow = () => game.state === 'aim' && (!net?.joined || game.turn === net.me);
 const cm = d => d === Infinity ? 'noch keine' : (d * 100).toFixed(d < 0.1 ? 1 : 0).replace('.', ',') + ' cm';
 
 function setMsg(text) {
@@ -303,20 +325,22 @@ function setMsg(text) {
   $('next').style.display = game.state === 'end' || game.state === 'over' ? '' : 'none';
   $('next').textContent = game.state === 'over' ? 'Neues Spiel' : 'Nächste Runde';
   drawBoard();
+  sendState();
 }
 function clearBalls() {
   for (const b of balls) scene.remove(b.mesh);
   balls.length = 0;
 }
-function startRound() {
+function startRound(prefix = '') {
   clearBalls();
   game.left = { red: BALLS_PER_TEAM, blue: BALLS_PER_TEAM };
-  beginTurn(game.starter);
+  beginTurn(game.starter, prefix);
 }
-function newGame() {
+function newGame(prefix = '') {
+  if (isGuest()) return send({ t: 'new' });
   game.score = { red: 0, blue: 0 };
   game.starter = 'red';
-  startRound();
+  startRound(prefix);
 }
 function beginTurn(team, prefix = '') {
   game.turn = team;
@@ -331,11 +355,16 @@ function beginTurn(team, prefix = '') {
   setMsg((prefix + ' ' + t).trim());
 }
 function throwBall(p, v) {
+  if (isGuest()) {               // der Gastgeber rechnet den Wurf
+    if (send({ t: 'throw', p: p.toArray(), v: v.toArray() })) game.state = 'wait';
+    return refreshHand();
+  }
   if (pallino()) { game.left[game.turn]--; addBall(game.turn, p, v); }
   else addBall('pallino', p, v);
   game.state = 'roll';
   game.quiet = 0;
   refreshHand();
+  sendState();
 }
 function afterRoll() {
   const p = pallino();
@@ -376,6 +405,7 @@ function finishRound() {
   }
 }
 function goOn() {
+  if (isGuest()) return void (['end', 'over'].includes(game.state) && send({ t: 'next' }));
   if (game.state === 'over') newGame();
   else if (game.state === 'end') startRound();
 }
@@ -441,10 +471,10 @@ canvas.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
   initAudio();
   aimAt(e);
-  if (game.state === 'aim') { charge = 0; canvas.setPointerCapture(e.pointerId); }
+  if (canThrow()) { charge = 0; canvas.setPointerCapture(e.pointerId); }
 });
 canvas.addEventListener('pointerup', () => {
-  if (charge === null || game.state !== 'aim') return;
+  if (charge === null || !canThrow()) return;
   const speed = V_MIN + (V_MAX - V_MIN) * power();
   charge = null;
   throwBall(START, velocity(speed, loft * Math.PI / 180, yaw));
@@ -457,7 +487,7 @@ addEventListener('keydown', e => {
   if (e.key === 'ArrowDown') setLoft(loft - 3);
 });
 $('next').onclick = goOn;
-$('restart').onclick = newGame;
+$('restart').onclick = () => newGame();
 $('mode').onchange = () => { $('mode').blur(); newGame(); };
 
 // Kugel in der Hand und Ziellinie
@@ -475,25 +505,26 @@ scene.add(aimLine);
 function refreshHand() {
   if (hand) hand.removeFromParent();
   hand = null;
-  if (game.state !== 'aim') return;
+  if (!canThrow()) return;
   hand = makeMesh(pallino() ? game.turn : 'pallino');
   scene.add(hand);
 }
 
 // ---------- Quest-Controller: Trigger halten, schwingen, loslassen ----------
 let holder = null, track = [];
+const controllers = [];
 for (const i of [0, 1]) {
   const c = renderer.xr.getController(i);
   c.add(new THREE.Mesh(new THREE.SphereGeometry(0.02, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffffff })));
   c.visible = false;
   c.addEventListener('selectstart', () => {
     initAudio();
-    if (game.state === 'aim') { holder = c; track = []; } else goOn();
+    if (canThrow()) { holder = c; track = []; } else goOn();
   });
   c.addEventListener('selectend', () => {
     if (holder !== c) return;
     holder = null;
-    if (game.state !== 'aim' || track.length < 2) return;
+    if (!canThrow() || track.length < 2) return;
     const a = track[0], b = track.at(-1), dt = b.t - a.t;
     if (dt <= 0) return;
     const v = b.p.clone().sub(a.p).divideScalar(dt);
@@ -501,17 +532,262 @@ for (const i of [0, 1]) {
     if (b.p.z < -0.6) return setMsg('Bitte hinter der vorderen Linie werfen.');
     throwBall(b.p, v);
   });
+  controllers.push(c);
   rig.add(c);
 }
-renderer.xr.addEventListener('sessionend', () => { holder = null; resetCamera(); resize(); });
+// Zu zweit stehen die Spieler in der Brille nebeneinander.
+function placeRig() {
+  rig.position.x = renderer.xr.isPresenting && net?.joined ? (net.me === 'red' ? -0.6 : 0.6) : 0;
+}
+renderer.xr.addEventListener('sessionstart', placeRig);
+renderer.xr.addEventListener('sessionend', () => { holder = null; placeRig(); resetCamera(); resize(); });
 navigator.xr?.isSessionSupported('immersive-vr').then(ok => {
   if (ok) document.body.append(VRButton.createButton(renderer));
 }).catch(() => {});
 
+// ---------- Mitspieler als Figur ----------
+const mate = new THREE.Group(), mateHead = new THREE.Group();
+const mateMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
+const visor = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.1, 0.08), new THREE.MeshStandardMaterial({ color: 0x22252a, roughness: 0.3 }));
+visor.position.z = -0.1;
+mateHead.add(new THREE.Mesh(new THREE.SphereGeometry(0.12, 24, 16), mateMat), visor);
+const mateHands = [0, 1].map(() => new THREE.Mesh(new THREE.SphereGeometry(0.045, 16, 12), mateMat));
+const mateBalls = { red: makeMesh('red'), blue: makeMesh('blue'), pallino: makeMesh('pallino') };
+mate.add(mateHead, ...mateHands, ...Object.values(mateBalls));
+mate.visible = false;
+scene.add(mate);
+let matePose = null;
+function moveMate(dt) {
+  if (matePose) matePose.age += dt;
+  const on = !!net?.open && !!matePose && matePose.age < 3;
+  const first = on && !mate.visible;
+  mate.visible = on;
+  if (!on) return;
+  const k = first ? 1 : 1 - Math.exp(-dt * 18);
+  mateMat.color.set(TEAMS[other(net.me)].color);
+  mateHead.position.lerp(matePose.h, k);
+  mateHead.quaternion.slerp(matePose.q, k);
+  mateHands.forEach((m, i) => { m.visible = !!matePose.c[i]; if (m.visible) m.position.lerp(matePose.c[i], k); });
+  const kind = matePose.b < 0 ? null : pallino() ? other(net.me) : 'pallino';
+  for (const t in mateBalls) {
+    mateBalls[t].visible = t === kind && !!matePose.c[matePose.b];
+    if (mateBalls[t].visible) mateBalls[t].position.copy(mateHands[matePose.b].position);
+  }
+}
+function sendPose() {
+  if (!renderer.xr.isPresenting) return;
+  const r = a => a.map(x => +x.toFixed(4)), p = new THREE.Vector3();
+  send({
+    t: 'p',
+    h: r([...camera.getWorldPosition(p).toArray(), ...camera.getWorldQuaternion(new THREE.Quaternion()).toArray()]),
+    c: controllers.map(c => c.visible ? r(c.getWorldPosition(p).toArray()) : null),
+    b: controllers.indexOf(holder)
+  });
+}
+
+// ---------- Verbindung: Gastgeber (Rot) rechnet, Gast (Blau) zeigt an ----------
+const PEER_LIB = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+const ROOM = 'boccia-quest-';
+const token = Math.random().toString(36).slice(2);
+function send(m) {
+  if (!net?.open || !net.conn?.open) return false;
+  net.conn.send(m);
+  return true;
+}
+function sendState() {
+  if (!isHost()) return;
+  send({
+    t: 's', state: game.state, turn: game.turn, left: game.left, score: game.score, msg: game.msg,
+    balls: balls.map(b => [b.team, +b.p.x.toFixed(4), +b.p.y.toFixed(4), +b.p.z.toFixed(4), b.out ? 1 : 0])
+  });
+}
+function netStatus(text) {
+  $('netstatus').textContent = text;
+  $('netstart').style.display = net ? 'none' : '';
+  $('leave').style.display = net ? '' : 'none';
+  $('mode').disabled = !!net?.joined;
+  drawBoard();
+}
+function netLine() {
+  if (!net) return '';
+  const code = isHost() ? ` Code: ${net.code}` : '';
+  if (net.open) return `Du spielst ${TEAMS[net.me].name}`;
+  return net.joined ? `Mitspieler getrennt, warte …${code}` : `Warte auf Mitspieler.${code}`;
+}
+function loadPeer() {
+  if (window.Peer) return Promise.resolve();
+  return new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = PEER_LIB; s.onload = ok;
+    s.onerror = () => { s.remove(); fail(); };
+    document.head.append(s);
+  });
+}
+async function startNet(role, code) {
+  initAudio();
+  if (net) return;
+  const me = net = { role, me: role === 'host' ? 'red' : 'blue', code, open: false, joined: false, conn: null, peer: null };
+  netStatus('Verbinde …');
+  try { await loadPeer(); } catch { if (net === me) leaveNet('Keine Internetverbindung.'); return; }
+  if (net === me) role === 'host' ? openRoom(me) : joinRoom(me);
+}
+function keepPeer(me) {          // Vermittlungsdienst bei Aussetzern neu anwählen
+  me.peer.on('disconnected', () => setTimeout(() => {
+    if (net === me && !me.peer.destroyed && me.peer.disconnected) me.peer.reconnect();
+  }, 2000));
+}
+function openRoom(me) {
+  me.code = String(1000 + Math.floor(Math.random() * 9000));
+  me.peer = new Peer(ROOM + me.code);
+  keepPeer(me);
+  me.peer.on('open', () => { if (net === me && !me.open) netStatus(`Dein Code: ${me.code}. Warte auf Mitspieler.`); });
+  me.peer.on('error', e => {
+    if (net !== me) return;
+    if (e.type === 'unavailable-id' && !me.joined) { me.peer.destroy(); openRoom(me); }
+    else if (!me.joined && e.type !== 'peer-unavailable') leaveNet('Verbindung nicht möglich. Bitte noch einmal versuchen.');
+  });
+  me.peer.on('connection', c => {
+    c.on('open', () => {
+      if (net !== me) return c.close();
+      const same = c.metadata?.token === me.guest;
+      if (me.open && !same) { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); return; }
+      const old = me.conn;
+      me.conn = c; me.guest = c.metadata?.token; me.open = true;
+      if (old) old.close();
+      const first = !me.joined;
+      me.joined = true;
+      placeRig();
+      netStatus(`Verbunden. Du spielst Rot. Code: ${me.code}`);
+      if (first) newGame('Mitspieler ist da!'); else sendState();
+    });
+    wire(me, c);
+  });
+}
+function joinRoom(me) {
+  me.peer = new Peer();
+  keepPeer(me);
+  me.peer.on('open', () => { if (!me.open) dial(me); });
+  me.peer.on('error', e => {
+    if (net !== me) return;
+    if (me.joined) return retry(me);
+    leaveNet(e.type === 'peer-unavailable' ? 'Kein Spiel mit diesem Code gefunden.' : 'Verbindung nicht möglich. Bitte noch einmal versuchen.');
+  });
+}
+function dial(me) {
+  if (net !== me || me.open) return;
+  if (me.peer.disconnected) return retry(me);
+  const c = me.conn = me.peer.connect(ROOM + me.code, { reliable: true, serialization: 'json', metadata: { token } });
+  c.on('open', () => {
+    if (net !== me || me.conn !== c) return c.close();
+    me.open = me.joined = true;
+    placeRig();
+    netStatus('Verbunden. Du spielst Blau.');
+  });
+  wire(me, c);
+  setTimeout(() => {
+    if (net !== me || me.open || me.conn !== c) return;
+    c.close();
+    if (me.joined) retry(me); else leaveNet('Keine Verbindung zum Mitspieler. Sind beide im selben WLAN?');
+  }, 12000);
+}
+function retry(me) {
+  clearTimeout(me.timer);
+  me.timer = setTimeout(() => dial(me), 2500);
+}
+function wire(me, c) {
+  c.on('data', m => { if (net === me && me.conn === c && m && typeof m === 'object') receive(m); });
+  c.on('close', () => {
+    if (net !== me || me.conn !== c || !me.open) return;
+    me.open = false; matePose = null;
+    netStatus(isHost() ? `Mitspieler getrennt. Er kann mit Code ${me.code} wieder beitreten.` : 'Verbindung verloren, verbinde neu …');
+    if (isGuest()) { charge = null; game.state = 'wait'; refreshHand(); retry(me); }
+  });
+}
+function leaveNet(text = 'Verbindung beendet.') {
+  const old = net;
+  net = null; matePose = null;
+  clearTimeout(old?.timer);
+  old?.peer?.destroy();
+  placeRig();
+  if (old?.joined) newGame();
+  netStatus(text + ' Mit zwei Brillen oder PCs spielen:');
+}
+const nums = (a, len) => Array.isArray(a) && a.length === len && a.every(Number.isFinite);
+function receive(m) {
+  if (m.t === 'p') {
+    if (!nums(m.h, 7) || !Array.isArray(m.c)) return;
+    matePose = {
+      h: new THREE.Vector3(...m.h.slice(0, 3)), q: new THREE.Quaternion(...m.h.slice(3)).normalize(),
+      c: [0, 1].map(i => nums(m.c[i], 3) ? new THREE.Vector3(...m.c[i]) : null),
+      b: m.b === 0 || m.b === 1 ? m.b : -1, age: 0
+    };
+  } else if (isHost()) {
+    if (m.t === 'throw' && game.state === 'aim' && game.turn === 'blue' && nums(m.p, 3) && nums(m.v, 3)) {
+      throwBall(new THREE.Vector3(...m.p), new THREE.Vector3(...m.v).clampLength(0, 15));
+    }
+    if (m.t === 'next') goOn();
+    if (m.t === 'new') newGame();
+  } else {
+    if (m.t === 'full') leaveNet('Dieses Spiel ist schon voll.');
+    if (m.t === 'k' && Number.isFinite(m.s) && Number.isFinite(m.f)) knock(m.s, Math.max(50, Math.min(2000, m.f)));
+    if (m.t === 's') applyState(m);
+  }
+}
+function applyState(m) {
+  const list = (Array.isArray(m.balls) ? m.balls : []).filter(b => ['red', 'blue', 'pallino'].includes(b?.[0]) && nums(b.slice(1, 4), 3)).slice(0, 9);
+  if (list.length < balls.length || balls.some((b, i) => b.team !== list[i][0])) clearBalls();
+  list.forEach((d, i) => {
+    const p = new THREE.Vector3(d[1], d[2], d[3]);
+    const b = balls[i] ?? addBall(d[0], p, new THREE.Vector3());
+    b.goal = p; b.out = !!d[4]; b.mesh.visible = !b.out;
+  });
+  const changed = m.state !== game.state || m.turn !== game.turn || m.msg !== game.msg;
+  game.state = String(m.state);
+  game.turn = m.turn === 'blue' ? 'blue' : 'red';
+  for (const t of ['red', 'blue']) {
+    game.left[t] = Number(m.left?.[t]) || 0;
+    game.score[t] = Number(m.score?.[t]) || 0;
+  }
+  if (!changed) return;
+  if (game.state !== 'roll') for (const b of balls) b.p.copy(b.goal);
+  if (!canThrow()) charge = null;
+  refreshHand();
+  setMsg(String(m.msg));
+}
+$('host').onclick = () => startNet('host');
+$('join').onclick = () => {
+  const code = $('code').value.trim();
+  if (!/^\d{4}$/.test(code)) return netStatus('Bitte den vierstelligen Code eingeben.');
+  $('code').blur();
+  startNet('guest', code);
+};
+$('code').onkeydown = e => { if (e.key === 'Enter') $('join').click(); };
+$('leave').onclick = () => leaveNet();
+addEventListener('pagehide', () => net?.peer?.destroy());
+
 // ---------- Ablauf ----------
+let sendTimer = 0;
+function netTick(dt) {
+  moveMate(dt);
+  if (!net?.open || (sendTimer += dt) < 1 / 30) return;
+  sendTimer = 0;
+  sendPose();
+  if (isHost() && game.state === 'roll') sendState();
+}
 let acc = 0;
 function update(dt) {
   if (charge !== null) charge += dt;
+  netTick(dt);
+  if (isGuest()) {
+    const k = 1 - Math.exp(-dt * 25);
+    for (const b of balls) {
+      if (!b.goal) continue;
+      const { x, z } = b.p;
+      b.p.lerp(b.goal, k);
+      spin(b, b.p.x - x, b.p.z - z);
+    }
+    return;
+  }
   if (game.state === 'think' && (game.timer -= dt) <= 0) aiThrow();
   if (game.state === 'roll') {
     acc += dt;
@@ -536,7 +812,7 @@ function render(time) {
       hand.position.copy(START);
     }
   }
-  aimLine.visible = !xr && game.state === 'aim';
+  aimLine.visible = !xr && canThrow();
   aimLine.rotation.y = -yaw;
   $('fill').style.width = power() * 100 + '%';
 
@@ -578,7 +854,7 @@ renderer.setAnimationLoop(t => {
   update(dt);
   render(t);
 });
-window.boccia = { game, balls, update, throwBall, velocity, solveSpeed, rollDistance, START, best, gap, goOn, newGame };
+window.boccia = { get net() { return net; }, receive, get matePose() { return matePose; }, mate, game, balls, update, throwBall, velocity, solveSpeed, rollDistance, START, best, gap, goOn, newGame };
 </script>
 </body>
 </html>
